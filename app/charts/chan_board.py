@@ -16,6 +16,7 @@ from typing import Any, Mapping, Sequence
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+from app.charts.chip_forecast import ChipForecast
 from scripts.chan_fractal_probe import (
     Fractal,
     KeyLevel,
@@ -54,13 +55,17 @@ def render_chan_board_html(
     n: int = WINDOW,
     include_plotlyjs: bool | str = "cdn",
     plan_lines: bool = False,
+    chip_forecast: ChipForecast | None = None,
 ) -> tuple[str, date, date, int, dict | None]:
     """Return Plotly HTML, visible start, visible end, length, and plan prices.
 
     Plan prices are present only when the target, buy, and stop lines are drawn.
+    ``chip_forecast`` is drawn only for the analyze page, over the volume profile.
     """
     window = prepare_chan_window(list(rows), n=n)
-    figure, plan = build_chan_figure(window, title=title, plan_lines=plan_lines)
+    figure, plan = build_chan_figure(
+        window, title=title, plan_lines=plan_lines, chip_forecast=chip_forecast
+    )
     html = figure.to_html(
         full_html=False,
         include_plotlyjs=include_plotlyjs,
@@ -90,7 +95,13 @@ def drawn_key_levels(window) -> list[KeyLevel]:
     )
 
 
-def build_chan_figure(window, *, title: str, plan_lines: bool = False):
+def build_chan_figure(
+    window,
+    *,
+    title: str,
+    plan_lines: bool = False,
+    chip_forecast: ChipForecast | None = None,
+):
     dates = window.dates
     keys = drawn_key_levels(window)
     plan = _chart_plan(window, keys) if plan_lines else None
@@ -120,6 +131,8 @@ def build_chan_figure(window, *, title: str, plan_lines: bool = False):
         _add_plan_lines(figure, window, plan)
     _add_fractals(figure, window, pad)
     _add_volume_profile(figure, window, levels)
+    if chip_forecast is not None:
+        _add_chip_forecast(figure, chip_forecast)
     _add_daily_volume(figure, window)
     _add_threshold(figure, threshold, sigma, mean, float(window.lows.min()))
 
@@ -520,6 +533,114 @@ def _add_plan_lines(figure: go.Figure, window, plan) -> None:
             row=1,
             col=1,
         )
+
+
+def _add_chip_forecast(figure: go.Figure, forecast: ChipForecast) -> None:
+    """Draw chips and f10 on their own horizontal scale, over the volume profile.
+
+    The profile's x-axis stays in raw shares. Chip and f10 lengths share a
+    hidden axis that runs to their own maximum, at 50% opacity. Hover shows
+    shares and probability, not that display length.
+    """
+    profile = next(trace for trace in figure.data if trace.name == "成交量档")
+    x_vol = profile.xaxis
+    y_price = profile.yaxis
+    centers = [low + 0.5 for low in forecast.lows]
+    f_shares = forecast.share_scale
+    span = max([*forecast.chip_shares, *f_shares, 1.0]) * 1.08
+    figure.update_layout(
+        **{
+            "xaxis5": dict(
+                overlaying=x_vol,
+                anchor=y_price,
+                range=[0, span],
+                showgrid=False,
+                zeroline=False,
+                showticklabels=False,
+                visible=False,
+                fixedrange=True,
+            )
+        }
+    )
+    chip_custom = [
+        [f"{low:.0f}", f"{low + 1:.0f}", shares / 1e8]
+        for low, shares in zip(forecast.lows, forecast.chip_shares)
+        if shares > 0
+    ]
+    figure.add_trace(
+        go.Bar(
+            y=[center for center, shares in zip(centers, forecast.chip_shares) if shares > 0],
+            x=[
+                shares
+                for shares in forecast.chip_shares
+                if shares > 0
+            ],
+            orientation="h",
+            width=0.9,
+            marker=dict(color="rgba(224, 122, 47, 0.5)", line=dict(width=0)),
+            name="筹码",
+            customdata=chip_custom,
+            hovertemplate=(
+                "筹码 %{customdata[0]}–%{customdata[1]} 元<br>"
+                "%{customdata[2]:.2f} 亿股<extra></extra>"
+            ),
+            xaxis="x5",
+            yaxis=y_price,
+        )
+    )
+    figure.add_trace(
+        go.Scatter(
+            x=list(f_shares),
+            y=centers,
+            mode="lines",
+            line=dict(color="rgba(29, 78, 216, 0.5)", width=1.6),
+            name="f10",
+            customdata=[
+                [f"{low:.0f}", f"{low + 1:.0f}", prob * 100]
+                for low, prob in zip(forecast.lows, forecast.probability)
+            ],
+            hovertemplate=(
+                "f10 %{customdata[0]}–%{customdata[1]} 元<br>"
+                "概率 %{customdata[2]:.1f}%<extra></extra>"
+            ),
+            xaxis="x5",
+            yaxis=y_price,
+        )
+    )
+    _mark_forecast_level(figure, x_vol, y_price, forecast.peak, "峰", "#b91c1c")
+    _mark_forecast_level(figure, x_vol, y_price, forecast.q05, "5%", "#7c3aed")
+    _mark_forecast_level(figure, x_vol, y_price, forecast.q95, "95%", "#7c3aed")
+
+
+def _mark_forecast_level(
+    figure: go.Figure,
+    x_axis: str,
+    y_axis: str,
+    price: float,
+    label: str,
+    color: str,
+) -> None:
+    figure.add_shape(
+        type="line",
+        xref=f"{x_axis} domain",
+        yref=y_axis,
+        x0=0,
+        x1=1,
+        y0=price,
+        y1=price,
+        line=dict(color=color, width=1.1, dash="dot"),
+    )
+    figure.add_annotation(
+        xref=f"{x_axis} domain",
+        yref=y_axis,
+        x=1,
+        y=price,
+        text=label,
+        showarrow=False,
+        xanchor="right",
+        yanchor="bottom",
+        font=dict(size=11, color=color, family=_FONT),
+    )
 
 
 def _add_daily_volume(figure: go.Figure, window) -> None:

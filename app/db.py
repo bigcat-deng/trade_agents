@@ -1264,6 +1264,46 @@ def fetch_latest_etf_universe() -> list[tuple[str, str]]:
             return [(str(row[0]), str(row[1] or "")) for row in cur.fetchall()]
 
 
+def fetch_stock_chip_rows(code: str, end: date, *, limit: int = 400) -> list[dict]:
+    """Oldest-first unadjusted bars through ``end``, for the chip forecast.
+
+    ``turn`` and ``pct_chg`` stay in percent. Rows missing a price, volume, or
+    turnover are dropped. The limit is long enough for a 1% washout on all but
+    the quietest names; whatever remains is the start of the book.
+    """
+    with psycopg.connect(database_url()) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT trade_date, high, low, close, volume, turn, pct_chg
+                FROM stock_daily_bar
+                WHERE code = %s
+                  AND trade_date <= %s
+                  AND tradestatus = 1
+                ORDER BY trade_date DESC
+                LIMIT %s
+                """,
+                (code, end, limit),
+            )
+            fetched = cur.fetchall()
+    rows: list[dict] = []
+    for trade_date, high, low, close, volume, turn, pct_chg in reversed(fetched):
+        if None in (high, low, close, volume, turn):
+            continue
+        rows.append(
+            {
+                "trade_date": trade_date,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": volume,
+                "turn": turn,
+                "pct_chg": pct_chg,
+            }
+        )
+    return rows
+
+
 def fetch_stock_bars_for_codes(
     codes: list[str],
     start: date,

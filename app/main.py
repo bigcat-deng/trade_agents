@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.charts.board_rotation import render_board_rotation
 from app.charts.chan_board import WINDOW as CHAN_BARS, chan_fetch_start, render_chan_board_html
+from app.charts.chip_forecast import forecast_chips
 from app.market_data.codes import to_baostock
 from app.market_data.providers.ths_line import (
     INDEX_NAMES,
@@ -48,6 +49,7 @@ from app.db import (
     fetch_industry_heat_window,
     fetch_rotation_dates,
     fetch_latest_etf_universe,
+    fetch_stock_chip_rows,
     fetch_stock_code_names,
     fetch_trading_dates_ending,
     fetch_latest_trading_stocks,
@@ -2841,6 +2843,17 @@ def _plan_row_view(row, heat_band: str = "") -> dict:
     }
 
 
+def _chip_forecast_for(code: str, end: date):
+    """Chips and f10 for a six-digit stock. Indexes and missing books draw nothing."""
+    if not code.isdigit():
+        return None
+    try:
+        rows = fetch_stock_chip_rows(to_baostock(code), end)
+    except (psycopg.Error, ValueError):
+        return None
+    return forecast_chips(rows)
+
+
 def _plan_price(value: float | None) -> str:
     if value is None:
         return "—"
@@ -2907,11 +2920,14 @@ def analyze_page(
         window_end = visible[-1]["trade_date"]
         title = payload["title"]
         chart_html = render_kline(visible, title=title, code=normalized)
+        chan_rows = [row for row in records if row["trade_date"] <= window_end]
+        chip_forecast = _chip_forecast_for(normalized, window_end)
         chan_html, chan_start, chan_end, chan_count, chan_plan = render_chan_board_html(
-            [row for row in records if row["trade_date"] <= window_end],
+            chan_rows,
             title=title,
             include_plotlyjs=False,
             plan_lines=True,
+            chip_forecast=chip_forecast,
         )
         heat_html = None
         heat_summary = None
@@ -2963,6 +2979,11 @@ def analyze_page(
             "chan_summary": (
                 f"缠论 · {chan_count} 根K线 · {chan_start} ~ {chan_end}"
                 " · 结束日向前最多 200 个交易日"
+                + (
+                    " · 右侧半透明层为筹码与 10 日分布，悬停看股数和概率"
+                    if chip_forecast is not None
+                    else ""
+                )
             ),
             "heat_html": heat_html,
             "heat_summary": heat_summary,
