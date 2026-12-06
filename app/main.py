@@ -2919,7 +2919,9 @@ def analyze_page(
         window_start = visible[0]["trade_date"]
         window_end = visible[-1]["trade_date"]
         title = payload["title"]
-        chart_html = render_kline(visible, title=title, code=normalized)
+        chart_html = render_kline(
+            visible, title=title, code=normalized, rsi=True
+        )
         chan_rows = [row for row in records if row["trade_date"] <= window_end]
         chip_forecast = _chip_forecast_for(normalized, window_end)
         chan_html, chan_start, chan_end, chan_count, chan_plan = render_chan_board_html(

@@ -19,6 +19,7 @@ BB_STD = 2.0
 MACD_FAST = 12
 MACD_SLOW = 26
 MACD_SIGNAL = 9
+RSI_PERIOD = 14
 
 
 def _as_dataframe(bars: Sequence[Mapping[str, Any]] | pd.DataFrame) -> pd.DataFrame:
@@ -74,6 +75,107 @@ def _macd(
     dea = dif.ewm(span=signal, adjust=False).mean()
     hist = dif - dea
     return dif, dea, hist
+
+
+def _rsi(close: pd.Series, *, period: int = RSI_PERIOD) -> pd.Series:
+    """Wilder RSI. The first value is the SMA of the first ``period`` changes."""
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = np.full(len(close), np.nan)
+    avg_loss = np.full(len(close), np.nan)
+    if period >= 1 and len(close) > period:
+        avg_gain[period] = float(gain.iloc[1 : period + 1].mean())
+        avg_loss[period] = float(loss.iloc[1 : period + 1].mean())
+        for index in range(period + 1, len(close)):
+            avg_gain[index] = (
+                avg_gain[index - 1] * (period - 1) + float(gain.iloc[index])
+            ) / period
+            avg_loss[index] = (
+                avg_loss[index - 1] * (period - 1) + float(loss.iloc[index])
+            ) / period
+    avg_gain_series = pd.Series(avg_gain, index=close.index)
+    avg_loss_series = pd.Series(avg_loss, index=close.index)
+    rs = avg_gain_series / avg_loss_series.where(avg_loss_series != 0)
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    rsi = rsi.mask((avg_loss_series == 0) & (avg_gain_series > 0), 100.0)
+    rsi = rsi.mask((avg_loss_series == 0) & (avg_gain_series == 0), 50.0)
+    return rsi
+
+
+def _rsi_quantiles(rsi: pd.Series) -> tuple[float, float] | None:
+    """10% and 90% of the finite RSI values on this chart."""
+    values = rsi.to_numpy(dtype=float)
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return None
+    low, high = np.quantile(finite, [0.1, 0.9])
+    return float(low), float(high)
+
+
+def _add_rsi_traces(
+    fig: go.Figure,
+    frame: pd.DataFrame,
+    rsi: pd.Series,
+    *,
+    period: int,
+    row: int,
+    col: int,
+) -> None:
+    fig.add_trace(
+        go.Scatter(
+            x=frame["trade_date"],
+            y=rsi,
+            name="RSI",
+            mode="lines",
+            connectgaps=False,
+            line=dict(color="#7c3aed", width=1.4),
+            hovertemplate="%{x|%Y-%m-%d}<br>RSI %{y:.1f}<extra></extra>",
+        ),
+        row=row,
+        col=col,
+    )
+    quantiles = _rsi_quantiles(rsi)
+    x0 = frame["trade_date"].iloc[0]
+    x1 = frame["trade_date"].iloc[-1]
+    if quantiles is not None:
+        for level, label, color in (
+            (quantiles[0], "10%", "#15803d"),
+            (quantiles[1], "90%", "#b91c1c"),
+        ):
+            fig.add_trace(
+                go.Scatter(
+                    x=[x0, x1],
+                    y=[level, level],
+                    name=f"RSI {label}",
+                    mode="lines",
+                    line=dict(color=color, width=1, dash="dot"),
+                    hoverinfo="skip",
+                    showlegend=False,
+                ),
+                row=row,
+                col=col,
+            )
+            fig.add_annotation(
+                x=x0,
+                y=level,
+                text=f"{label} {level:.1f}",
+                showarrow=False,
+                xanchor="left",
+                yanchor="bottom",
+                font=dict(size=11, color=color),
+                bgcolor="rgba(255,253,248,0.85)",
+                row=row,
+                col=col,
+            )
+    fig.update_yaxes(
+        title_text=f"RSI({period})",
+        range=[0, 100],
+        automargin=False,
+        row=row,
+        col=col,
+    )
+    fig.update_xaxes(rangeslider_visible=False, row=row, col=col)
 
 
 def _price_volume_profile(
@@ -463,6 +565,8 @@ def build_kline_figure(
     macd_fast: int = MACD_FAST,
     macd_slow: int = MACD_SLOW,
     macd_signal: int = MACD_SIGNAL,
+    rsi: bool = False,
+    rsi_period: int = RSI_PERIOD,
     heats: Sequence[Mapping[str, Any]] | None = None,
     price_overlays: Sequence[Mapping[str, Any]] | None = None,
 ) -> go.Figure:
@@ -486,6 +590,8 @@ def build_kline_figure(
             close, fast=macd_fast, slow=macd_slow, signal=macd_signal
         )
 
+    rsi_values = _rsi(close, period=rsi_period) if rsi else None
+
     if height is None:
         if show_volume and macd:
             height = 640
@@ -493,6 +599,8 @@ def build_kline_figure(
             height = 560
         else:
             height = 480
+        if rsi:
+            height += 140
 
     candle = go.Candlestick(
         x=frame["trade_date"],
@@ -519,39 +627,39 @@ def build_kline_figure(
             if pd.notna(lower_min):
                 price_min = min(price_min, float(lower_min))
 
+        lower = ["volume"]
         if macd:
-            fig = make_subplots(
-                rows=3,
-                cols=2,
-                column_widths=[0.18, 0.82],
-                row_heights=[0.52, 0.22, 0.26],
-                shared_xaxes=False,
-                vertical_spacing=0.03,
-                horizontal_spacing=0.02,
-                specs=[
-                    [{"type": "xy"}, {"type": "xy"}],
-                    [None, {"type": "xy"}],
-                    [None, {"type": "xy"}],
-                ],
-            )
-            volume_row, macd_row = 2, 3
-            select_xrefs = ["x2", "x3", "x4"]
+            lower.append("macd")
+        if rsi:
+            lower.append("rsi")
+        if len(lower) == 1:
+            row_heights = [0.72, 0.28]
+            vertical_spacing = 0.04
+        elif len(lower) == 2:
+            row_heights = [0.52, 0.22, 0.26]
+            vertical_spacing = 0.03
         else:
-            fig = make_subplots(
-                rows=2,
-                cols=2,
-                column_widths=[0.18, 0.82],
-                row_heights=[0.72, 0.28],
-                shared_xaxes=False,
-                vertical_spacing=0.04,
-                horizontal_spacing=0.02,
-                specs=[
-                    [{"type": "xy"}, {"type": "xy"}],
-                    [None, {"type": "xy"}],
-                ],
-            )
-            volume_row, macd_row = 2, None
-            select_xrefs = ["x2", "x3"]
+            row_heights = [0.46, 0.18, 0.18, 0.18]
+            vertical_spacing = 0.03
+        specs: list[list[dict[str, str] | None]] = [
+            [{"type": "xy"}, {"type": "xy"}]
+        ]
+        specs.extend([None, {"type": "xy"}] for _ in lower)
+        fig = make_subplots(
+            rows=1 + len(lower),
+            cols=2,
+            column_widths=[0.18, 0.82],
+            row_heights=row_heights,
+            shared_xaxes=False,
+            vertical_spacing=vertical_spacing,
+            horizontal_spacing=0.02,
+            specs=specs,
+        )
+        row_of = {name: index + 2 for index, name in enumerate(lower)}
+        volume_row = row_of["volume"]
+        macd_row = row_of.get("macd")
+        rsi_row = row_of.get("rsi")
+        select_xrefs = ["x2"] + [f"x{index + 3}" for index in range(len(lower))]
 
         fig.add_trace(
             go.Bar(
@@ -613,12 +721,28 @@ def build_kline_figure(
         if macd and macd_row is not None and dif is not None:
             _add_macd_traces(fig, frame, dif, dea, hist, row=macd_row, col=2)
             _match_date_axis(fig, "x2", row=macd_row, col=2)
+        if rsi and rsi_row is not None and rsi_values is not None:
+            _add_rsi_traces(
+                fig,
+                frame,
+                rsi_values,
+                period=rsi_period,
+                row=rsi_row,
+                col=2,
+            )
+            _match_date_axis(fig, "x2", row=rsi_row, col=2)
     else:
+        lower = []
         if macd:
+            lower.append("macd")
+        if rsi:
+            lower.append("rsi")
+        if lower:
+            row_heights = [0.7, 0.3] if len(lower) == 1 else [0.56, 0.22, 0.22]
             fig = make_subplots(
-                rows=2,
+                rows=1 + len(lower),
                 cols=1,
-                row_heights=[0.7, 0.3],
+                row_heights=row_heights,
                 shared_xaxes=True,
                 vertical_spacing=0.04,
             )
@@ -633,8 +757,19 @@ def build_kline_figure(
             _add_price_overlays(fig, price_overlays, row=1, col=1)
             fig.update_yaxes(title_text="Price", row=1, col=1)
             fig.update_xaxes(rangeslider_visible=False, row=1, col=1)
-            _add_macd_traces(fig, frame, dif, dea, hist, row=2, col=1)
-            select_xrefs = ["x", "x2"]
+            row_of = {name: index + 2 for index, name in enumerate(lower)}
+            if macd and dif is not None:
+                _add_macd_traces(fig, frame, dif, dea, hist, row=row_of["macd"], col=1)
+            if rsi and rsi_values is not None:
+                _add_rsi_traces(
+                    fig,
+                    frame,
+                    rsi_values,
+                    period=rsi_period,
+                    row=row_of["rsi"],
+                    col=1,
+                )
+            select_xrefs = ["x"] + [f"x{index + 2}" for index in range(len(lower))]
         else:
             fig = go.Figure()
             fig.add_trace(candle)
@@ -762,6 +897,8 @@ def render_kline(
     height: int | None = None,
     bollinger: bool = True,
     macd: bool = True,
+    rsi: bool = False,
+    rsi_period: int = RSI_PERIOD,
     heats: Sequence[Mapping[str, Any]] | None = None,
     price_overlays: Sequence[Mapping[str, Any]] | None = None,
     include_plotlyjs: bool | str = "cdn",
@@ -774,6 +911,8 @@ def render_kline(
         height=height,
         bollinger=bollinger,
         macd=macd,
+        rsi=rsi,
+        rsi_period=rsi_period,
         heats=heats,
         price_overlays=price_overlays,
     )
