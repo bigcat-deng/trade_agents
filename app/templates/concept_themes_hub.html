@@ -128,6 +128,70 @@
       padding: 1.5rem 1rem;
       color: var(--muted);
     }
+    .reading {
+      margin-top: 0.25rem;
+      padding: 1rem 1.1rem 1.15rem;
+      background: var(--card);
+      border: 1px solid var(--line);
+    }
+    .reading-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin: 0 0 0.35rem;
+    }
+    .reading-head h2 {
+      margin: 0;
+      font-size: 1.15rem;
+    }
+    .reading-head button {
+      flex: 0 0 auto;
+      padding: 0.3rem 0.7rem;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--bg);
+      color: var(--ink);
+      font: inherit;
+      font-size: 0.88rem;
+      cursor: pointer;
+    }
+    .reading-head button:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    .reading .conclusion {
+      margin: 0.75rem 0 0;
+      line-height: 1.65;
+    }
+    .reading h3 {
+      margin: 1.15rem 0 0.4rem;
+      font-size: 1rem;
+    }
+    .reading .table-wrap { overflow-x: auto; }
+    .reading table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.92rem;
+    }
+    .reading th,
+    .reading td {
+      padding: 0.35rem 0.5rem;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      white-space: nowrap;
+    }
+    .reading td.num {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    .reading a { color: #1d4ed8; text-decoration: none; }
+    .reading a:hover { text-decoration: underline; }
+    .reading .empty-section {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
   </style>
   <script charset="utf-8" src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 </head>
@@ -156,10 +220,19 @@
     {% endif %}
     <p class="meta" id="hub-meta"></p>
     <div id="hub-body"></div>
+    <section class="reading" id="heat-reading">
+      <div class="reading-head">
+        <h2>热度解读</h2>
+        <button type="button" id="reread-btn">重新解读</button>
+      </div>
+      <p class="meta" id="reading-meta"></p>
+      <div id="reading-body">正在解读…</div>
+    </section>
   </main>
   <script>
     const dates = {{ dates | tojson }};
     const hubApi = {{ hub_api | tojson }};
+    const interpretTemplate = {{ interpret_template | tojson }};
     const initial = {{ initial | tojson }};
     const slider = document.getElementById("date-slider");
     const dateLabel = document.getElementById("slider-date");
@@ -230,6 +303,116 @@
       const data = await response.json();
       meta.textContent = data.meta_line || "";
       renderHub(data);
+      loadReading(day, false);
+    }
+
+    const readingMeta = document.getElementById("reading-meta");
+    const readingBody = document.getElementById("reading-body");
+    const rereadBtn = document.getElementById("reread-btn");
+    let readingRequestId = 0;
+
+    function fmtDelta(value) {
+      if (value === null || value === undefined || value === "") return "—";
+      return Number(value).toFixed(1);
+    }
+
+    function renderReading(reading) {
+      readingBody.replaceChildren();
+      if (!reading || !reading.conclusion) {
+        readingBody.textContent = "解读失败";
+        return;
+      }
+      const conclusion = document.createElement("p");
+      conclusion.className = "conclusion";
+      conclusion.textContent = reading.conclusion;
+      readingBody.appendChild(conclusion);
+      const columns = [
+        ["theme", "主题"],
+        ["badge_a", "群A"],
+        ["badge_ab", "A↔B"],
+        ["delta_a", "ΔA"],
+        ["delta_b", "ΔB"],
+        ["judgment", "判断"],
+      ];
+      for (const section of reading.sections || []) {
+        const heading = document.createElement("h3");
+        heading.textContent = section.title;
+        readingBody.appendChild(heading);
+        const rows = section.rows || [];
+        if (!rows.length) {
+          const empty = document.createElement("p");
+          empty.className = "empty-section";
+          empty.textContent = "没有符合条件的主题";
+          readingBody.appendChild(empty);
+          continue;
+        }
+        const wrap = document.createElement("div");
+        wrap.className = "table-wrap";
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const headRow = document.createElement("tr");
+        for (const [, label] of columns) {
+          const th = document.createElement("th");
+          th.textContent = label;
+          headRow.appendChild(th);
+        }
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+        const tbody = document.createElement("tbody");
+        for (const row of rows) {
+          const tr = document.createElement("tr");
+          for (const [key] of columns) {
+            const td = document.createElement("td");
+            if (key === "theme" && row.href) {
+              const link = document.createElement("a");
+              link.href = row.href;
+              link.textContent = row.theme || "";
+              td.appendChild(link);
+            } else if (key === "delta_a" || key === "delta_b") {
+              td.className = "num";
+              td.textContent = fmtDelta(row[key]);
+            } else {
+              td.textContent = row[key] || "—";
+            }
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        readingBody.appendChild(wrap);
+      }
+    }
+
+    async function loadReading(asOf, force) {
+      if (!interpretTemplate || !asOf || !readingMeta || !readingBody) return;
+      const ticket = ++readingRequestId;
+      readingMeta.textContent = force ? "正在重新解读…" : "截至 " + asOf;
+      if (!force) readingBody.textContent = "正在解读…";
+      if (rereadBtn) rereadBtn.disabled = true;
+      try {
+        const response = await fetch("/api/interpret/" + interpretTemplate, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({as_of: asOf, force: !!force}),
+        });
+        const payload = await response.json();
+        if (ticket !== readingRequestId) return;
+        if (!response.ok) {
+          readingMeta.textContent = "解读失败";
+          readingBody.textContent = payload.detail || "解读失败";
+          return;
+        }
+        const cached = payload.cached ? " · 缓存" : "";
+        readingMeta.textContent = "截至 " + payload.as_of + " · " + payload.model + cached;
+        renderReading(payload.reading);
+      } catch (err) {
+        if (ticket !== readingRequestId) return;
+        readingMeta.textContent = "解读失败";
+        readingBody.textContent = "解读失败";
+      } finally {
+        if (ticket === readingRequestId && rereadBtn) rereadBtn.disabled = false;
+      }
     }
 
     if (slider) {
@@ -237,9 +420,16 @@
         loadDate(Number(slider.value));
       });
     }
+    if (rereadBtn) {
+      rereadBtn.addEventListener("click", () => {
+        const day = dateLabel ? dateLabel.textContent : initial.as_of;
+        loadReading(day, true);
+      });
+    }
 
     meta.textContent = initial.meta_line || "";
     renderHub(initial);
+    loadReading(initial.as_of, false);
   </script>
 </body>
 </html>

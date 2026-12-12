@@ -1101,6 +1101,7 @@ def _themes_hub_page_payload(
         "hub_api": "/api/boards/concept/themes",
         "back_href": "/",
         "back_label": "索引",
+        "interpret_template": "themes-hub-reading",
         "initial": data,
     }
 

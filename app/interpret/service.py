@@ -45,6 +45,12 @@ from app.interpret.industry_smooth_range import (
     build_industry_smooth_return_reading_prompt,
 )
 from app.interpret.industry_rim_joint import build_industry_rim_joint_reading_prompt
+from app.interpret.themes_hub import (
+    TEMPLATE_NAME as THEMES_HUB_TEMPLATE,
+    build_themes_hub_prompt,
+    normalize_themes_hub_reading,
+    reading_json,
+)
 from app.prompts.template import load_prompt
 
 
@@ -78,6 +84,7 @@ BUILDERS = {
     "industry-smooth-range-reading": build_industry_smooth_range_reading_prompt,
     "industry-smooth-return-reading": build_industry_smooth_return_reading_prompt,
     "industry-rim-joint-reading": build_industry_rim_joint_reading_prompt,
+    THEMES_HUB_TEMPLATE: build_themes_hub_prompt,
 }
 
 
@@ -144,6 +151,9 @@ def interpret(
         except FileNotFoundError as exc:
             raise UnknownTemplate(template_name) from exc
         raise UnknownTemplate(template_name)
+
+    if template_name == THEMES_HUB_TEMPLATE:
+        return _interpret_themes_hub(builder, as_of, force=force)
 
     if template_name in PROSE_THEME_TEMPLATES:
         return _interpret_prose(
@@ -216,6 +226,66 @@ def interpret(
         model=response_model,
         content=saved,
         reading=attach_cross_stats(reading, resolved, board_type),
+        cached=False,
+    )
+
+
+def _interpret_themes_hub(builder, as_of: date | None, *, force: bool) -> Interpretation:
+    template, prompt, resolved, snaps = builder(as_of)
+    settings = model_settings(template)
+    missing = [
+        name
+        for name, value in (
+            ("LLM_BASE_URL", settings["base_url"]),
+            ("LLM_MODEL", settings["model"]),
+            ("LLM_API_KEY", settings["api_key"]),
+        )
+        if not value
+    ]
+    if missing:
+        raise InterpretConfigError(missing)
+
+    request_model = settings["model"]
+    if not force:
+        stored = fetch_interpret_result(template.name, resolved, request_model)
+        if stored is not None:
+            response_model, content = stored
+            reading = normalize_themes_hub_reading(content, snaps)
+            if reading is not None:
+                return Interpretation(
+                    template=template.name,
+                    as_of=resolved,
+                    model=response_model,
+                    content=content,
+                    reading=reading,
+                    cached=True,
+                )
+
+    content, response_model = interpret_industry_heat(prompt, settings)
+    reading = normalize_themes_hub_reading(content, snaps)
+    if reading is None:
+        content, response_model = interpret_industry_heat(
+            prompt
+            + "\n\n只输出一个 JSON 对象，键名使用 conclusion、together、split、watch。",
+            settings,
+        )
+        reading = normalize_themes_hub_reading(content, snaps)
+    if reading is None:
+        raise InterpretFormatError("model reply is not the expected JSON reading")
+
+    save_interpret_result(
+        template.name,
+        resolved,
+        request_model,
+        response_model,
+        reading_json(content),
+    )
+    return Interpretation(
+        template=template.name,
+        as_of=resolved,
+        model=response_model,
+        content=reading_json(content),
+        reading=reading,
         cached=False,
     )
 
